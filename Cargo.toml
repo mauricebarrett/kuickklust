@@ -2,5 +2,23 @@
 name = "kuickklust"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[features]
+default = []
+gpu = ["dep:cuvs"]
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+cuvs = { version = ">=26.10, <26.11", optional = true }
+leiden-rs = { version = "0.8.1", default-features = false, features = ["rayon"] }
+needletail = "0.7.4"
+rayon = "1.12.0"
+spoars = { version = "0.1.4", default-features = false }
+usearch = "2"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

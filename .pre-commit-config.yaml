@@ -1,0 +1,53 @@
+# Pre-commit hooks configuration for KuickKlust
+repos:
+  # Rust formatting and checking
+  - repo: https://github.com/doublify/pre-commit-rust
+    rev: v1.0
+    hooks:
+      - id: fmt
+        name: Cargo format check
+        args: ['--all', '--', '--check']
+
+      - id: cargo-check
+        name: Cargo check
+
+      - id: clippy
+        name: Cargo clippy (deny warnings)
+        args:
+          - --all-targets
+          - --
+          - -D
+          - warnings
+
+  # General file checks
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+        name: Trim trailing whitespace
+
+      - id: end-of-file-fixer
+        name: Fix end of files
+
+      - id: check-yaml
+        name: Check YAML syntax
+
+      - id: check-toml
+        name: Check TOML syntax
+
+      - id: check-added-large-files
+        name: Check for large files
+        args: ['--maxkb=1000']
+
+      - id: mixed-line-ending
+        name: Check line endings
+        args: ['--fix=lf']
+
+  # Conventional Commits check (matches CI commitizen check)
+  - repo: local
+    hooks:
+      - id: commitizen-check
+        name: Commitizen commit message check
+        entry: cz check --commit-msg-file
+        language: system
+        stages: [commit-msg]

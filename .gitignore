@@ -6,3 +6,10 @@
 # Added by cargo
 
 /target
+
+
+# Tests (only if you want to keep tests/ untracked)
+/tests/
+# Python cache
+__pycache__/
+*.pyc

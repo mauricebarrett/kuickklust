@@ -6,6 +6,53 @@ platforms = ['linux-64']
 version = "0.1.0"
 
 [tasks]
+build = "cargo build"
+release = "cargo build --release"
+test = "cargo test"
+clippy = "cargo clippy --all-targets"
 
 [dependencies]
 rust = ">=1.100.0,<1.101"
+
+[feature.test]
+channels = ["conda-forge", "bioconda"]
+
+[feature.test.dependencies]
+python = ">=3.12,<3.13"
+matplotlib = ">=3.9"
+raxtax = "*"
+badread = ">=0.4.0"
+samtools = "*"
+seqkit = "*"
+seqtk = "*"
+
+[feature.dev.dependencies]
+commitizen = ">=4.10.0,<5"
+pre-commit = ">=4.4.0,<5"
+
+[feature.test.tasks]
+install-primerpincer = "cargo install primerpincer"
+
+[feature.gpu]
+channels = ["rapidsai", "conda-forge"]
+
+[feature.gpu.dependencies]
+libcuvs = ">=26.10,<26.11"
+cuda-version = ">=12.8,<13.4"
+cuda-cudart-dev = "*"
+cmake = "*"
+
+[feature.gpu.activation.env]
+CMAKE_PREFIX_PATH = "$CONDA_PREFIX"
+
+[feature.gpu.tasks]
+build-gpu = "cargo build --features gpu"
+release-gpu = "cargo build --release --features gpu"
+test-gpu = "cargo test --features gpu"
+clippy-gpu = "cargo clippy --all-targets --features gpu"
+
+[environments]
+default = { solve-group = "default" }
+test = { features = ["test"], solve-group = "test" }
+gpu = { features = ["gpu"], solve-group = "gpu" }
+dev = { features = ["dev"], solve-group = "default" }
