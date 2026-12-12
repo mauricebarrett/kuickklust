@@ -37,6 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write # Required by release-plz to inspect/comment on associated PRs
       id-token: write # Required for crates.io Trusted Publishing (OIDC)
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
