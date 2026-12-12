@@ -2,11 +2,30 @@
 name = "kuickklust"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "Apache-2.0"
+authors = ["Maurice Barrett <mauricepatrickbarrett@gmail.com>"]
+description = "Fast reference-free clustering and consensus calling for long-read 16S rRNA amplicon data"
+repository = "https://github.com/mauricebarrett/kuickklust"
+homepage = "https://github.com/mauricebarrett/kuickklust"
+documentation = "https://github.com/mauricebarrett/kuickklust"
+keywords = ["bioinformatics", "16s", "clustering", "microbiome", "long-reads"]
+categories = ["command-line-utilities", "science"]
+readme = "README.md"
+include = [
+    "/src/**",
+    "/build.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = true
 
 [features]
 default = []

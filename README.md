@@ -1,7 +1,7 @@
 # KuickKlust
+
 KuickKlust performs rapid, reference-free clustering of long reads—including error-prone reads—from third-generation sequencing platforms such as Oxford Nanopore Technologies (ONT) and Pacific Biosciences (PacBio). It is primarily built for full-length 16S rRNA microbiome amplicon data, and can also be applied to other oriented long-read amplicon or full-length transcriptomic datasets.
 
-## About
 ## About
 
 A common strategy in sequence-based analyses—including full-length 16S rRNA microbiome profiling—is to cluster reads prior to downstream analysis. The main goals of clustering are to:
@@ -16,18 +16,40 @@ To address this, KuickKlust converts sequences into position-aware spaced $k$-me
 
 In addition, KuickKlust performs post-consensus identity-based merging to consolidate over-split clusters and *de novo* chimera removal, outputting polished representative sequences and a unified multi-sample count table ready for downstream analysis.
 
-
-
 ## Installation
 
+### Prebuilt binaries (CPU, recommended)
 
-## How It Works
+Download the precompiled CPU binary for Linux (`x86_64` with AVX2 / `aarch64`) or macOS (`aarch64` / `x86_64`) from the [GitHub Releases](https://github.com/mauricebarrett/kuickklust/releases) page.
 
-1. **Streaming ingest & lossless exact dereplication** — Reads one or more FASTQ/FASTA files (or an entire folder / sample manifest, plain or `.gz`/`.bz2`/`.xz`/`.zst`), tracks per-sample read counts and best quality scores, and collapses exact duplicate sequences via 128-bit XXH3 (preventing zero-distance cliques from starving $k$-NN neighborhoods on high-Q reads).
-2. **Position-aware spaced Gaussian-RBF $k$-mers + block-wise CountSketch** — Extracts complementary spaced seeds, weights occurrences across $B$ unit-L2 Gaussian RBF positional centers across $[0, 1]$ via a precomputed lookup table, scales by read-weighted smoothed IDF (zeroing out words below `--min-df` so singleton ONT errors do not inflate L2 norms), and encodes each sequence as an L2-normalized dense vector (exact when `n_words * rbf_bins <= 8,192`, else block-wise CountSketch auto-defaulting to `2048`).
-3. **Approximate $k$-NN graph (`USearch` CPU / `cuVS` GPU)** — Indexes L2-normalized dense vectors behind a pluggable `AnnIndex` trait (`--processor cpu|gpu|auto`: `USearch` HNSW with `NumKong` SIMD `f16` inner product on CPU; NVIDIA RAPIDS `cuVS` CAGRA / brute-force on GPU), queries top-$k$ neighbors per unique sequence, prunes edges below `--min-similarity`, and symmetrizes to an undirected weighted graph.
-4. **Parallel CPM Leiden (`leiden-rs`)** — Clusters using the Constant Potts Model (avoiding Modularity's resolution limit so rare taxa are judged by the same local density bar regardless of dataset size).
-5. **Representative consensus (`spoars`), post-POA alignment merge, de novo chimera removal, & count table** — Selects the top `--poa-reads` centroid-closest unique sequences per micro-cluster (preserving phased templates when exact read multiplicity already meets `--poa-reads`), runs parallel SIMD POA (`--rep-mode poa`) or single-read medoid selection (`--rep-mode medoid`), merges over-split representatives whose pairwise alignment identity meets `--merge-identity` (default `0.995`, prefiltered by k-mer centroid cosine), and removes post-POA PCR bimeras using abundance-skewed UCHIME scoring (`--chimera-min-score`, default `0.28`, writing removed sequences to `chimeras.fasta`).
+### With Cargo (CPU)
+
+Requires Rust `1.88` or newer ([install rustup](https://rustup.rs)) and a C++17 compiler (for `USearch`):
+
+```bash
+# Install from crates.io
+cargo install kuickklust
+
+# Or build from source
+git clone https://github.com/mauricebarrett/kuickklust.git
+cd kuickklust
+cargo build --release
+```
+
+### With Pixi (CPU or NVIDIA GPU)
+
+```bash
+git clone https://github.com/mauricebarrett/kuickklust.git
+cd kuickklust
+
+# CPU build (zero CUDA dependencies)
+pixi run release
+
+# NVIDIA GPU build (installs RAPIDS libcuvs + CUDA runtime into isolated .pixi/envs/gpu)
+pixi run -e gpu release-gpu
+```
+
+The compiled binary is written to `target/release/kuickklust` (with embedded RPATH in GPU builds so `--processor gpu` / `--processor auto` works from any shell).
 
 ## Input Expectations
 
@@ -46,35 +68,12 @@ primerpincer \
   -e 0.15 -O 6 -w 200 -m 1300 -M 1600 -q 15 -t 16
 ```
 
-## Installation
-
-### With Pixi (recommended)
-
-```bash
-git clone git@github.com:mauricebarrett/kuickklust.git
-cd kuickklust
-
-# CPU build (zero CUDA dependencies)
-pixi run release
-
-# NVIDIA GPU build (installs RAPIDS libcuvs + CUDA runtime into isolated .pixi/envs/gpu)
-pixi run -e gpu release-gpu
-```
-
-The compiled binary is written to `target/release/kuickklust` (with embedded RPATH in GPU builds so `--processor gpu` / `--processor auto` works from any shell).
-
-### With Cargo
-
-```bash
-cargo build --release
-```
-
 ## Usage
 
 ### Cluster a folder of FASTQ/FASTA files (one sample per file)
 
 ```bash
-kuickklust -i path/to/fastq_dir/ -o results/
+kuickklust -i path/to/trimmed_fastqs/ -o results/
 ```
 
 Passing a directory to `-i` discovers all `.fastq`, `.fq`, `.fasta`, `.fa`, and `.fna` files (plain or `.gz`/`.bz2`/`.xz`/`.zst`) in sorted filename order and derives each sample name from the filename stem.
@@ -87,19 +86,27 @@ kuickklust -i sample_a.fastq.gz sample_b.fastq.gz -o results/
 
 # Sample manifest (TSV: sample_id<TAB>path, optional header)
 kuickklust --manifest samples.tsv -o results/ --write-assignments
+```
 
-# Run kuickklust with default settings
-/home/maurice/github/kuickklust/target/release/kuickklust \
-  -i /home/maurice/projects/zymo_16s_ont/trimmed \
-  -o /home/maurice/projects/zymo_16s_ont/kuickklust_default \
-  --write-assignments
+### Presets, GPU acceleration, and OTU merging
 
-# Inspect the run log and top clusters
-cat /home/maurice/projects/zymo_16s_ont/kuickklust_default/kuickklust.log
-head -n 20 /home/maurice/projects/zymo_16s_ont/kuickklust_default/counts.tsv
-grep "^>" /home/maurice/projects/zymo_16s_ont/kuickklust_default/representatives.fasta | head -n 20
+```bash
+# PacBio HiFi / ONT Duplex / Q30+ reads
+kuickklust -i path/to/trimmed_fastqs/ -o results/ --preset hifi
 
+# Use NVIDIA GPU backend (requires GPU build) or auto-detect GPU/CPU
+kuickklust -i path/to/trimmed_fastqs/ -o results/ --processor auto
 
+# Coarser species-level post-POA merging (default: 0.995)
+kuickklust -i path/to/trimmed_fastqs/ -o results/ --merge-identity 0.99
+```
+
+### Inspecting outputs
+
+```bash
+cat results/kuickklust.log
+head -n 20 results/counts.tsv
+grep "^>" results/representatives.fasta | head -n 20
 ```
 
 ## Outputs
@@ -116,7 +123,7 @@ Every run writes into `-o / --output`:
 
 ## CLI Parameters
 
-All flags are named literally for the parameter they control:
+Run `kuickklust --help` for the full CLI summary. All flags are named literally for the parameter they control:
 
 ### Input / Output
 - `-i, --input <PATH>...` — One or more FASTQ/FASTA files or directories (conflicts with `--manifest`).
@@ -149,59 +156,39 @@ All flags are named literally for the parameter they control:
 - `-t, --threads <usize>` — Worker thread count (defaults to all logical cores).
 - `--seed <u64>` *(default: `42`)* — Deterministic seed for CountSketch hashing and Leiden.
 
-## GutMock Benchmark Preparation
+## How It Works
 
-To build the ZymoBIOMICS D6331 (GutMock) benchmark suite—`gold_standard.tsv`, Badread (`nanopore2023` / `pacbio2021`) synthetic `perfect_0pct` / `sup_99pct` / `hifi_998pct` tiers (100k reads each), and real ONT R10.4.1 SUP replicates (`real_trimmed/rep{1..4}.fastq.gz`, streamed from `ont-open-data`)—run [scripts/prepare_gutmock_benchmark.py](scripts/prepare_gutmock_benchmark.py) inside the `test` Pixi environment:
+1. **Streaming ingest & lossless exact dereplication** — Reads one or more FASTQ/FASTA files (or an entire folder / sample manifest, plain or `.gz`/`.bz2`/`.xz`/`.zst`), tracks per-sample read counts and best quality scores, and collapses exact duplicate sequences via 128-bit XXH3 (preventing zero-distance cliques from starving $k$-NN neighborhoods on high-Q reads).
+2. **Position-aware spaced Gaussian-RBF $k$-mers + block-wise CountSketch** — Extracts complementary spaced seeds, weights occurrences across $B$ unit-L2 Gaussian RBF positional centers across $[0, 1]$ via a precomputed lookup table, scales by read-weighted smoothed IDF (zeroing out words below `--min-df` so singleton ONT errors do not inflate L2 norms), and encodes each sequence as an L2-normalized dense vector (exact when `n_words * rbf_bins <= 8,192`, else block-wise CountSketch auto-defaulting to `2048`).
+3. **Approximate $k$-NN graph (`USearch` CPU / `cuVS` GPU)** — Indexes L2-normalized dense vectors behind a pluggable `AnnIndex` trait (`--processor cpu|gpu|auto`: `USearch` HNSW with `NumKong` SIMD `f16` inner product on CPU; NVIDIA RAPIDS `cuVS` CAGRA / brute-force on GPU), queries top-$k$ neighbors per unique sequence, prunes edges below `--min-similarity`, and symmetrizes to an undirected weighted graph.
+4. **Parallel CPM Leiden (`leiden-rs`)** — Clusters using the Constant Potts Model (avoiding Modularity's resolution limit so rare taxa are judged by the same local density bar regardless of dataset size).
+5. **Representative consensus (`spoars`), post-POA alignment merge, de novo chimera removal, & count table** — Selects the top `--poa-reads` centroid-closest unique sequences per micro-cluster (preserving phased templates when exact read multiplicity already meets `--poa-reads`), runs parallel SIMD POA (`--rep-mode poa`) or single-read medoid selection (`--rep-mode medoid`), merges over-split representatives whose pairwise alignment identity meets `--merge-identity` (default `0.995`, prefiltered by k-mer centroid cosine), and removes post-POA PCR bimeras using abundance-skewed UCHIME scoring (`--chimera-min-score`, default `0.28`, writing removed sequences to `chimeras.fasta`).
 
-```bash
-pixi install -e test
-pixi run -e test install-primerpincer
+## Benchmarking & Parameter Tuning
 
-pixi run -e test python scripts/prepare_gutmock_benchmark.py \
-  -o /home/maurice/projects/zymo_16s_ont/gutmock_benchmark \
-  -d /home/maurice/sata_storage/databases/raxtax_16s/ssu_all_r232_full_raxtax_db/ssu_all_r232_full_derep_raxtax.bin \
-  -t 60
-```
+Scripts for preparing the ZymoBIOMICS D6331 (GutMock) synthetic/real benchmark suite and running CPU/GPU parameter grid searches with Raxtax taxonomic evaluation are documented in [scripts/README.md](scripts/README.md).
 
-## Parameter Grid Search & Raxtax Classification
+## Contributing
 
-To sweep `kuickklust` across all prepared GutMock tiers (`sup_99pct`, `real_trimmed`, `hifi_998pct`, `perfect_0pct`) against `gold_standard.tsv`, pass the `prepare_gutmock_benchmark.py` output directory to [scripts/grid_search.py](scripts/grid_search.py). Both `--processor cpu` and `--processor gpu` operate in the exact same dense CountSketch embedding space and run the same flat 36-point default grid per tier:
+Contributions to KuickKlust are welcome!
 
-```bash
-# Build GPU-enabled binary (supports both --processor cpu and --processor gpu)
-pixi run -e gpu release-gpu
-pixi install -e test
+1. Fork the repository and create a branch (`git checkout -b feat/my-change`).
+2. Install the dev environment and git hooks:
+   ```bash
+   pixi install -e dev
+   pixi run -e dev pre-commit install --hook-type pre-commit --hook-type commit-msg
+   ```
+3. Run formatting, linting, and tests:
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test --locked
+   ```
+4. Commit using [Conventional Commits](https://www.conventionalcommits.org/) (`feat: ...`, `fix: ...`) and open a Pull Request.
 
-# CPU sweep (USearch -> <input>/grid_search/cpu/<tier>/)
-pixi run -e test python scripts/grid_search.py \
-  -i /home/maurice/projects/zymo_16s_ont/gutmock_benchmark \
-  -d /home/maurice/sata_storage/databases/raxtax_16s/ssu_all_r232_full_raxtax_db/ssu_all_r232_full_derep_raxtax.bin \
-  -t 60
-
-# GPU sweep (cuVS -> <input>/grid_search/gpu/<tier>/)
-pixi run -e test python scripts/grid_search.py \
-  -i /home/maurice/projects/zymo_16s_ont/gutmock_benchmark \
-  -d /home/maurice/sata_storage/databases/raxtax_16s/ssu_all_r232_full_raxtax_db/ssu_all_r232_full_derep_raxtax.bin \
-  --processor gpu \
-  -t 60
-```
-
-### Default Flat Grid (36 Points / Tier, Shared by CPU & GPU)
-
-| Axis | Flag | Default Values |
-|---|---|---|
-| $k$-mer weight | `--kmer-weights` | `8` |
-| RBF positional bins | `--rbf-bins` | `2 4` |
-| CountSketch dim | `--vector-dims` | `2048` |
-| Min cosine similarity | `--min-similarities` | `0.60 0.65 0.70` |
-| CPM Leiden resolution | `--resolutions` | `0.0003 0.001` |
-| Post-POA merge identity | `--merge-identities` | `0.985 0.99 0.995` |
-| Post-POA chimera min score | `--chimera-min-scores` | `0.28` |
-
-### Grid Search Outputs
-Written under `-o / --out-dir` (default: `<input>/grid_search/<processor>/<tier>/`):
-- Per grid point (`<out_dir>/<tier>/<tag>/`): standard `kuickklust` outputs (including `chimeras.fasta`), raw `raxtax/raxtax.tsv`, `cluster_taxonomy.tsv`, `species_counts.tsv` (species × sample abundance matrix), and **`species_barplot.png`** (per-sample stacked barplot with leftmost `Expected (Gold)` column).
-- Per tier (`<out_dir>/<tier>/`): **`grid_summary.tsv`**, **`grid_ranked.tsv`** (using pure `raxtax` species from `gold_standard.tsv` and clustered-read-normalized Bray-Curtis, ranked by low FP + ≥ 85% capture guardrails, taxa recall, and normalized BC + cluster compactness on synthetic tiers / FP + compactness + capture on `real_trimmed`), and **`grid_species_barplot.png`** (cross-grid pooled species stacked barplot with `clusters/species` and Bray-Curtis annotations).
+**CI & Releases:**
+- Pull requests run Commitizen message checks, `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test --locked`, and `cargo audit`.
+- Merges to `main` trigger [`release-plz`](https://release-plz.dev) to maintain Release PRs (`Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`), publish to crates.io via Trusted Publishing, and build cross-platform CPU release binaries.
 
 ## License
 

@@ -3,7 +3,6 @@ authors = ["maurice barrett <mauricepatrickbarrett@gmail.com>"]
 channels = ['conda-forge']
 name = "kuickklust"
 platforms = ['linux-64']
-version = "0.1.0"
 
 [tasks]
 build = "cargo build"
