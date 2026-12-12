@@ -157,6 +157,117 @@ pub fn build_ann_index(
     ))
 }
 
+const ORPHAN_EXACT_LIMIT: usize = 4_096;
+const ORPHAN_SELF_SIM_THRESHOLD: f32 = 0.99;
+
+/// Deterministic SplitMix64 Fisher-Yates shuffle so HNSW parallel insertion interleaves
+/// distinct taxa/samples evenly regardless of input ordering or worker thread count.
+fn shuffle_deterministic(ids: &mut [usize], mut state: u64) {
+    for i in (1..ids.len()).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        ids.swap(i, j);
+    }
+}
+
+/// Rescue edges among vectors stranded in disconnected HNSW components unreachable from the
+/// entry point (e.g., rare orthogonal taxa inserted after dominant clusters saturate layer-0 slots).
+fn rescue_orphan_edges(
+    orphans: &[usize],
+    embeddings: &EncodedEmbeddings,
+    k: usize,
+    min_similarity: f32,
+) -> Result<Vec<WeightedEdge>> {
+    if orphans.len() <= 1 || k == 0 {
+        return Ok(Vec::new());
+    }
+    let dim = embeddings.dim;
+    if orphans.len() <= ORPHAN_EXACT_LIMIT {
+        let edges = orphans
+            .par_iter()
+            .flat_map(|&u| {
+                let row_u = &embeddings.data[u * dim..(u + 1) * dim];
+                let mut hits: Vec<(f32, usize)> = Vec::new();
+                for &v in orphans {
+                    if v == u {
+                        continue;
+                    }
+                    let row_v = &embeddings.data[v * dim..(v + 1) * dim];
+                    let sim = dense_dot(row_u, row_v).clamp(0.0, 1.0);
+                    if sim >= min_similarity {
+                        hits.push((sim, v));
+                    }
+                }
+                if hits.len() > k {
+                    hits.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    hits.truncate(k);
+                }
+                hits.into_iter()
+                    .map(|(sim, v)| WeightedEdge {
+                        u: u.min(v) as u32,
+                        v: u.max(v) as u32,
+                        weight: sim,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        return Ok(edges);
+    }
+
+    let mut sub_data = Vec::with_capacity(orphans.len() * dim);
+    for &uid in orphans {
+        sub_data.extend_from_slice(&embeddings.data[uid * dim..(uid + 1) * dim]);
+    }
+    let sub_emb = EncodedEmbeddings {
+        data: sub_data,
+        dim,
+        is_zero_norm: vec![false; orphans.len()],
+        active_words: embeddings.active_words,
+        total_words: embeddings.total_words,
+        zero_norm_count: 0,
+    };
+    let sub_index = UsearchBackend::build(&sub_emb, k)?;
+    let k_query = (k + 1).min(orphans.len());
+    let ef_search = (k * 6).max(128).max(k_query);
+    sub_index.index.change_expansion_search(ef_search);
+
+    let edges: Vec<WeightedEdge> = (0..orphans.len())
+        .into_par_iter()
+        .try_fold(Vec::new, |mut local, lu| -> Result<Vec<WeightedEdge>> {
+            let row = &sub_emb.data[lu * dim..(lu + 1) * dim];
+            let matches = sub_index
+                .index
+                .search(row, k_query)
+                .context("USearch orphan rescue k-NN search failed")?;
+            let u = orphans[lu];
+            for (&key, &dist) in matches.keys.iter().zip(matches.distances.iter()) {
+                let lv = key as usize;
+                if lv == lu {
+                    continue;
+                }
+                let sim = (1.0 - dist).clamp(0.0, 1.0);
+                if sim >= min_similarity {
+                    let v = orphans[lv];
+                    local.push(WeightedEdge {
+                        u: u.min(v) as u32,
+                        v: u.max(v) as u32,
+                        weight: sim,
+                    });
+                }
+            }
+            Ok(local)
+        })
+        .try_reduce(Vec::new, |mut a, b| {
+            a.extend(b);
+            Ok(a)
+        })?;
+    Ok(edges)
+}
+
 pub struct UsearchBackend {
     index: Index,
     indexed_count: usize,
@@ -165,11 +276,12 @@ pub struct UsearchBackend {
 impl UsearchBackend {
     pub fn build(embeddings: &EncodedEmbeddings, neighbors_hint: usize) -> Result<Self> {
         let n_nodes = embeddings.is_zero_norm.len();
-        let active_ids: Vec<usize> = (0..n_nodes)
+        let mut active_ids: Vec<usize> = (0..n_nodes)
             .filter(|&i| !embeddings.is_zero_norm[i])
             .collect();
         let indexed_count = active_ids.len();
         let dim = embeddings.dim;
+        shuffle_deterministic(&mut active_ids, 0x9E37_79B9_7F4A_7C15);
 
         let options = IndexOptions {
             dimensions: dim,
@@ -261,35 +373,62 @@ impl AnnIndex for UsearchBackend {
         self.index.change_expansion_search(ef_search);
         let dim = embeddings.dim;
 
-        let raw_edges: Vec<WeightedEdge> = (0..n_nodes)
+        let (mut raw_edges, orphans): (Vec<WeightedEdge>, Vec<usize>) = (0..n_nodes)
             .into_par_iter()
             .filter(|&u| !embeddings.is_zero_norm[u])
-            .try_fold(Vec::new, |mut local, u| -> Result<Vec<WeightedEdge>> {
-                let row = &embeddings.data[u * dim..(u + 1) * dim];
-                let matches = self
-                    .index
-                    .search(row, k_query)
-                    .context("USearch k-NN search failed")?;
-                for (&key, &dist) in matches.keys.iter().zip(matches.distances.iter()) {
-                    let v = key as usize;
-                    if v == u {
-                        continue;
+            .try_fold(
+                || (Vec::new(), Vec::new()),
+                |(mut local_edges, mut local_orphans),
+                 u|
+                 -> Result<(Vec<WeightedEdge>, Vec<usize>)> {
+                    let row = &embeddings.data[u * dim..(u + 1) * dim];
+                    let matches = self
+                        .index
+                        .search(row, k_query)
+                        .context("USearch k-NN search failed")?;
+                    let mut reached_self = false;
+                    let mut max_sim = 0.0_f32;
+                    for (&key, &dist) in matches.keys.iter().zip(matches.distances.iter()) {
+                        let v = key as usize;
+                        let sim = (1.0 - dist).clamp(0.0, 1.0);
+                        if sim > max_sim {
+                            max_sim = sim;
+                        }
+                        if v == u {
+                            reached_self = true;
+                            continue;
+                        }
+                        if sim >= min_similarity {
+                            local_edges.push(WeightedEdge {
+                                u: u.min(v) as u32,
+                                v: u.max(v) as u32,
+                                weight: sim,
+                            });
+                        }
                     }
-                    let sim = (1.0 - dist).clamp(0.0, 1.0);
-                    if sim >= min_similarity {
-                        local.push(WeightedEdge {
-                            u: u.min(v) as u32,
-                            v: u.max(v) as u32,
-                            weight: sim,
-                        });
+                    if !reached_self && max_sim < ORPHAN_SELF_SIM_THRESHOLD {
+                        local_orphans.push(u);
                     }
-                }
-                Ok(local)
-            })
-            .try_reduce(Vec::new, |mut a, b| {
-                a.extend(b);
-                Ok(a)
-            })?;
+                    Ok((local_edges, local_orphans))
+                },
+            )
+            .try_reduce(
+                || (Vec::new(), Vec::new()),
+                |(mut edges_a, mut orphans_a), (edges_b, orphans_b)| {
+                    edges_a.extend(edges_b);
+                    orphans_a.extend(orphans_b);
+                    Ok((edges_a, orphans_a))
+                },
+            )?;
+
+        if orphans.len() >= 2 {
+            raw_edges.extend(rescue_orphan_edges(
+                &orphans,
+                embeddings,
+                k,
+                min_similarity,
+            )?);
+        }
 
         let (edges, mut stats) = finalize_undirected_edges(raw_edges, n_nodes);
         stats.num_edges = edges.len();
@@ -417,6 +556,64 @@ mod tests {
                 (e.v as usize) / per_island,
                 "unexpected cross-island edge: {e:?}"
             );
+        }
+    }
+
+    #[test]
+    fn usearch_recalls_rare_orthogonal_island_under_single_thread() {
+        let dim = 32usize;
+        let dominant_n = 1_200usize;
+        let rare_n = 15usize;
+        let n = dominant_n + rare_n;
+        let mut data = vec![0.0_f32; n * dim];
+
+        for i in 0..dominant_n {
+            let row = &mut data[i * dim..(i + 1) * dim];
+            row[0] = 0.98;
+            row[1 + (i % 7)] = 0.19899749;
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for v in row.iter_mut() {
+                *v /= norm;
+            }
+        }
+        for i in 0..rare_n {
+            let uid = dominant_n + i;
+            let row = &mut data[uid * dim..(uid + 1) * dim];
+            row[16] = 0.98;
+            row[17 + (i % 7)] = 0.19899749;
+            let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for v in row.iter_mut() {
+                *v /= norm;
+            }
+        }
+
+        let emb = EncodedEmbeddings {
+            data,
+            dim,
+            is_zero_norm: vec![false; n],
+            active_words: dim,
+            total_words: dim,
+            zero_norm_count: 0,
+        };
+
+        // Run inside a dedicated 1-thread Rayon pool (worst case for HNSW island stranding).
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (edges, stats) = pool.install(|| {
+            let backend = UsearchBackend::build(&emb, 20).unwrap();
+            backend.knn_edges(&emb, 20, 0.90).unwrap()
+        });
+
+        assert_eq!(
+            stats.isolated_nodes, 0,
+            "rare orthogonal island should not be dropped under single-threaded HNSW insert"
+        );
+        for e in &edges {
+            let u_rare = (e.u as usize) >= dominant_n;
+            let v_rare = (e.v as usize) >= dominant_n;
+            assert_eq!(u_rare, v_rare, "unexpected cross-island edge: {e:?}");
         }
     }
 }
