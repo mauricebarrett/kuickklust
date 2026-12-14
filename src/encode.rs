@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+use crate::cli::IdfMode;
 use crate::io::UniqueDataset;
 
 const RBF_LUT_SLOTS: usize = 2048;
@@ -178,7 +179,7 @@ pub fn compute_rbf_weights(p: f64, n_bins: usize, sigma_scale: f64) -> Vec<(u16,
 }
 
 #[inline]
-fn extract_word(seq: &[u8], start: usize, offsets: &[usize]) -> Option<usize> {
+pub fn extract_word(seq: &[u8], start: usize, offsets: &[usize]) -> Option<usize> {
     let mut word = 0usize;
     for &off in offsets {
         let code = BASE_CODE[seq[start + off] as usize];
@@ -198,8 +199,13 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Compute read-weighted smoothed per-word IDF, zeroing words seen in fewer than `min_df` reads.
-pub fn compute_idf(dataset: &UniqueDataset, spec: &KmerSpec, min_df: u32) -> (Vec<f32>, usize) {
+/// Compute read-weighted smoothed per-word weights per `idf_mode`, zeroing words seen in fewer than `min_df` reads.
+pub fn compute_idf(
+    dataset: &UniqueDataset,
+    spec: &KmerSpec,
+    min_df: u32,
+    idf_mode: IdfMode,
+) -> (Vec<f32>, usize) {
     let n_words = spec.n_words;
     let n_unique = dataset.num_unique();
     if n_unique == 0 || dataset.total_reads == 0 {
@@ -256,7 +262,13 @@ pub fn compute_idf(dataset: &UniqueDataset, spec: &KmerSpec, min_df: u32) -> (Ve
                 0.0
             } else {
                 active_words += 1;
-                (((1.0 + n_reads) / (1.0 + d as f64)).ln() + 1.0) as f32
+                match idf_mode {
+                    IdfMode::Dataset => (((1.0 + n_reads) / (1.0 + d as f64)).ln() + 1.0) as f32,
+                    IdfMode::DatasetSqrt => {
+                        ((((1.0 + n_reads) / (1.0 + d as f64)).ln() + 1.0) as f32).sqrt()
+                    }
+                    IdfMode::None => 1.0,
+                }
             }
         })
         .collect();
@@ -301,11 +313,24 @@ pub fn encode_dataset(
     dataset: &UniqueDataset,
     spec: &KmerSpec,
     min_df: u32,
+    idf_mode: IdfMode,
     seed: u64,
 ) -> EncodedEmbeddings {
+    let (idf, _) = compute_idf(dataset, spec, min_df, idf_mode);
+    encode_dataset_with_idf(dataset, spec, &idf, seed)
+}
+
+/// Encode every unique sequence using an explicit per-word weight vector (`idf.len() == spec.n_words`).
+pub fn encode_dataset_with_idf(
+    dataset: &UniqueDataset,
+    spec: &KmerSpec,
+    idf: &[f32],
+    seed: u64,
+) -> EncodedEmbeddings {
+    debug_assert_eq!(idf.len(), spec.n_words);
     let n_unique = dataset.num_unique();
     let dim = spec.output_dim();
-    let (idf, active_words) = compute_idf(dataset, spec, min_df);
+    let active_words = idf.iter().filter(|&&w| w > 0.0).count();
     let rbf_lut = RbfLut::new(spec.n_bins, spec.sigma_scale);
 
     match spec.mode {
@@ -536,7 +561,7 @@ mod tests {
         let ds = make_dataset(&[(s_common, 5), (s_rare_single, 1)]);
         let spec = KmerSpec::new(5, 1, 0.8, 0).unwrap();
         assert_eq!(spec.mode, EncodingMode::ExactDense);
-        let (idf, active) = compute_idf(&ds, &spec, 2);
+        let (idf, active) = compute_idf(&ds, &spec, 2, IdfMode::Dataset);
         let ttttt = 0b11_11_11_11_11usize;
         let aaaaa = 0usize;
         assert_eq!(idf[ttttt], 0.0, "singleton error word should be zeroed");
@@ -568,8 +593,8 @@ mod tests {
 
         // CountSketch (`vector_dim = 2048`) tracks exact RBF cosine closely and separates taxa/chimeras.
         let sketch_spec = KmerSpec::new(7, 8, 0.8, 2048).unwrap();
-        let sketch_emb = encode_dataset(&ds, &sketch_spec, 2, 42);
-        let (idf, _) = compute_idf(&ds, &sketch_spec, 2);
+        let sketch_emb = encode_dataset(&ds, &sketch_spec, 2, IdfMode::Dataset, 42);
+        let (idf, _) = compute_idf(&ds, &sketch_spec, 2, IdfMode::Dataset);
 
         let sp0 = exact_reference_rbf(&taxon_a, &sketch_spec, &idf);
         let sp1 = exact_reference_rbf(&a_noisy1, &sketch_spec, &idf);
@@ -598,8 +623,8 @@ mod tests {
         let ds = make_dataset(&[(&a, 5), (&b, 5)]);
         let spec = KmerSpec::new(5, 4, 0.8, 0).unwrap();
         assert_eq!(spec.mode, EncodingMode::ExactDense);
-        let emb = encode_dataset(&ds, &spec, 2, 42);
-        let (idf, _) = compute_idf(&ds, &spec, 2);
+        let emb = encode_dataset(&ds, &spec, 2, IdfMode::Dataset, 42);
+        let (idf, _) = compute_idf(&ds, &spec, 2, IdfMode::Dataset);
         let r0 = exact_reference_rbf(&a, &spec, &idf);
         let r1 = exact_reference_rbf(&b, &spec, &idf);
         let ref_cos: f32 = r0
@@ -607,5 +632,48 @@ mod tests {
             .map(|(k, &v)| v * r1.get(k).copied().unwrap_or(0.0))
             .sum();
         assert!((dot_pair(&emb, 0, 1) - ref_cos).abs() < 1e-3);
+    }
+
+    #[test]
+    fn encode_dataset_with_idf_matches_encode_dataset() {
+        let a = random_dna(1450, 77);
+        let b = mutate_dna(&a, 0.02, 88);
+        let ds = make_dataset(&[(&a, 4), (&b, 4)]);
+        let spec = KmerSpec::new(7, 2, 0.8, 2048).unwrap();
+        for mode in [IdfMode::Dataset, IdfMode::DatasetSqrt, IdfMode::None] {
+            let emb1 = encode_dataset(&ds, &spec, 2, mode, 42);
+            let (idf, _) = compute_idf(&ds, &spec, 2, mode);
+            let emb2 = encode_dataset_with_idf(&ds, &spec, &idf, 42);
+            assert_eq!(emb1.data, emb2.data);
+            assert_eq!(emb1.active_words, emb2.active_words);
+        }
+    }
+
+    #[test]
+    fn idf_modes_scale_weights_and_preserve_min_df_filtering() {
+        let s_common = b"AAAAAAAAAAAAAAAAAAAA";
+        let s_mid = b"CCCCCCCCCCCCCCCCCCCC";
+        let s_single = b"TTTTTTTTTTTTTTTTTTTT";
+        let ds = make_dataset(&[(s_common, 10), (s_mid, 2), (s_single, 1)]);
+        let spec = KmerSpec::new(5, 1, 0.8, 0).unwrap();
+        let aaaaa = 0usize;
+        let ccccc = 0b01_01_01_01_01usize;
+        let ttttt = 0b11_11_11_11_11usize;
+
+        let (idf_ds, act_ds) = compute_idf(&ds, &spec, 2, IdfMode::Dataset);
+        let (idf_sq, act_sq) = compute_idf(&ds, &spec, 2, IdfMode::DatasetSqrt);
+        let (idf_no, act_no) = compute_idf(&ds, &spec, 2, IdfMode::None);
+
+        assert_eq!(act_ds, act_sq);
+        assert_eq!(act_ds, act_no);
+        assert_eq!(idf_ds[ttttt], 0.0);
+        assert_eq!(idf_sq[ttttt], 0.0);
+        assert_eq!(idf_no[ttttt], 0.0);
+
+        assert!(idf_ds[ccccc] > idf_ds[aaaaa] && idf_ds[aaaaa] > 1.0);
+        assert!((idf_sq[aaaaa] - idf_ds[aaaaa].sqrt()).abs() < 1e-6);
+        assert!((idf_sq[ccccc] - idf_ds[ccccc].sqrt()).abs() < 1e-6);
+        assert_eq!(idf_no[aaaaa], 1.0);
+        assert_eq!(idf_no[ccccc], 1.0);
     }
 }

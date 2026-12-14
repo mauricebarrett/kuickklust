@@ -2,6 +2,8 @@
 
 KuickKlust performs rapid, reference-free clustering of long reads—including error-prone reads—from third-generation sequencing platforms such as Oxford Nanopore Technologies (ONT) and Pacific Biosciences (PacBio). It is primarily built for full-length 16S rRNA microbiome amplicon data, and can also be applied to other oriented long-read amplicon or full-length transcriptomic datasets.
 
+By replacing expensive pairwise sequence alignment with position-aware spaced $k$-mer vectors and near-linear approximate nearest-neighbor (ANN) search on CPU or GPU, KuickKlust avoids the quadratic scaling bottleneck of alignment-based clusterers, enabling reference-free long-read clustering across large cohorts and population-scale microbiome studies. In preliminary GPU benchmarks on full-length ONT 16S datasets (50k–125k reads), KuickKlust clusters reads in 8–16 s—**8–20× faster than VSEARCH** (97–99%) and **>30× faster end-to-end** (including `minimap2` classification of consensus representatives against GTDB r232) than read-level profilers like **Emu**, with comparable or higher species-level accuracy.
+
 ## About
 
 A common strategy in sequence-based analyses—including full-length 16S rRNA microbiome profiling—is to cluster reads prior to downstream analysis. The main goals of clustering are to:
@@ -12,7 +14,7 @@ A common strategy in sequence-based analyses—including full-length 16S rRNA mi
 
 Traditional alignment-based clustering approaches—whether all-vs-all pairwise comparison or greedy centroid aligners such as VSEARCH—suffer from super-linear to quadratic ($O(N^2)$) scaling as the number of unique sequences grows. This bottleneck is exacerbated by long reads (where each pairwise alignment is more expensive) and sequencing errors (which inflate the number of unique sequences and centroids).
 
-To address this, KuickKlust converts sequences into position-aware spaced $k$-mer feature vectors and leverages approximate nearest-neighbor (ANN) search—scaling near-linearly on CPU or GPU—together with Leiden community detection to cluster reads, followed by Partial Order Alignment (POA) consensus calling.
+To address this, KuickKlust embeds reads as position-aware spaced $k$-mer vectors, builds an ANN $k$-NN graph on CPU or GPU, partitions it with Leiden community detection, and calls Partial Order Alignment (POA) consensus sequences.
 
 In addition, KuickKlust performs post-consensus identity-based merging to consolidate over-split clusters and *de novo* chimera removal, outputting polished representative sequences and a unified multi-sample count table ready for downstream analysis.
 
@@ -133,17 +135,18 @@ Run `kuickklust --help` for the full CLI summary. All flags are named literally 
 
 ### Encoding
 - `--preset <ont-sup|hifi>` *(default: `ont-sup`)* — Read-accuracy preset setting default `--min-similarity` (explicit `--min-similarity` overrides):
-  - `ont-sup` (~99% accuracy, ONT R10.4.1 SUP Q≥15 — **default**): `min_similarity=0.60`
-  - `hifi` (≥99.8% accuracy, PacBio HiFi / ONT Duplex / Q30+): `min_similarity=0.65`
+  - `ont-sup` (~99% accuracy, ONT R10.4.1 SUP Q≥15 — **default**): `min_similarity=0.65`
+  - `hifi` (≥99.8% accuracy, PacBio HiFi / ONT Duplex / Q30+): `min_similarity=0.70`
 - `--kmer-weight <5..=8>` *(default: `8`)* — Active bases per complementary disjoint-wildcard spaced seed (2 masks).
 - `--rbf-bins <usize>` *(default: `2`)* — Number of Gaussian RBF centers across $[0, 1]$ (`1` disables positional encoding).
 - `--rbf-sigma-scale <f32>` *(default: `0.8`)* — Gaussian bandwidth multiplier relative to bin spacing ($\sigma = \text{scale} / (B - 1)$).
 - `--vector-dim <usize>` *(default: exact dense when `<= 8,192`, else auto `2048` CountSketch)* — CountSketch dimensionality reduction used uniformly on both CPU and GPU. Omitting `--vector-dim` uses exact dense RBF when `n_words * rbf_bins <= 8,192` and auto-selects `2048` CountSketch above that limit.
 - `--min-df <u32>` *(default: `2`)* — Minimum total read count required for a $k$-mer word to receive non-zero IDF weight. Setting `>= 2` drops singleton ONT error $k$-mers before L2 normalization.
+- `--idf-mode <dataset|dataset-sqrt|none>` *(default: `dataset-sqrt`)* — Inverse document frequency weighting scheme for $k$-mer words: `dataset` (read-weighted smoothed IDF), `dataset-sqrt` (square-root dampened IDF), or `none` (uniform term frequency with `--min-df` noise filtering).
 
 ### Graph & Clustering
 - `-k, --neighbors <usize>` *(default: `20`)* — Number of approximate nearest neighbors queried per unique sequence in ANN search.
-- `--min-similarity <f32>` *(preset default: `0.60` / `0.65`)* — Minimum cosine similarity required to retain an edge in the $k$-NN graph. Higher values tighten separation between closely related taxa; lower values tolerate higher sequencing error rates.
+- `--min-similarity <f32>` *(preset default: `0.65` / `0.70`)* — Minimum cosine similarity required to retain an edge in the $k$-NN graph. Higher values tighten separation between closely related taxa; lower values tolerate higher sequencing error rates.
 - `--resolution <f64>` *(default: `0.001`)* — Leiden CPM resolution $\gamma > 0$. Higher $\gamma$ enforces denser communities (finer strain/operon-level splitting); lower $\gamma$ produces broader species-level clusters.
 - `--merge-identity <f32>` *(default: `0.995`)* — Post-POA greedy pairwise sequence alignment identity threshold (`0` disables, ignoring terminal overhangs and requiring ≥ 80% overlap). Preserves fine strain/sub-species resolution (~99.15% splits) on full-length V1–V9 16S; pass `0.99` for ~1–2 clusters/species or `0.985` for ultra-compact ~1 cluster/species OTUs while still separating *E. coli* vs *Salmonella*.
 - `--chimera-min-score <f32>` *(default: `0.28`)* — Minimum UCHIME bimera score (`H`) to flag and remove a post-POA consensus cluster as a PCR chimera (`0` disables). Removed sequences are written to `chimeras.fasta` and their reads are excluded from `counts.tsv` (marked `unassigned` in `assignments.tsv`).
@@ -159,14 +162,14 @@ Run `kuickklust --help` for the full CLI summary. All flags are named literally 
 ## How It Works
 
 1. **Streaming ingest & lossless exact dereplication** — Reads one or more FASTQ/FASTA files (or an entire folder / sample manifest, plain or `.gz`/`.bz2`/`.xz`/`.zst`), tracks per-sample read counts and best quality scores, and collapses exact duplicate sequences via 128-bit XXH3 (preventing zero-distance cliques from starving $k$-NN neighborhoods on high-Q reads).
-2. **Position-aware spaced Gaussian-RBF $k$-mers + block-wise CountSketch** — Extracts complementary spaced seeds, weights occurrences across $B$ unit-L2 Gaussian RBF positional centers across $[0, 1]$ via a precomputed lookup table, scales by read-weighted smoothed IDF (zeroing out words below `--min-df` so singleton ONT errors do not inflate L2 norms), and encodes each sequence as an L2-normalized dense vector (exact when `n_words * rbf_bins <= 8,192`, else block-wise CountSketch auto-defaulting to `2048`).
+2. **Position-aware spaced Gaussian-RBF $k$-mers + block-wise CountSketch** — Extracts complementary spaced seeds, weights occurrences across $B$ unit-L2 Gaussian RBF positional centers across $[0, 1]$ via a precomputed lookup table, scales by smoothed IDF (`--idf-mode`, default `dataset-sqrt`, zeroing out words below `--min-df` so singleton ONT errors do not inflate L2 norms), and encodes each sequence as an L2-normalized dense vector (exact when `n_words * rbf_bins <= 8,192`, else block-wise CountSketch auto-defaulting to `2048`).
 3. **Approximate $k$-NN graph (`USearch` CPU / `cuVS` GPU)** — Indexes L2-normalized dense vectors behind a pluggable `AnnIndex` trait (`--processor cpu|gpu|auto`: `USearch` HNSW with `NumKong` SIMD `f16` inner product on CPU; NVIDIA RAPIDS `cuVS` CAGRA / brute-force on GPU), queries top-$k$ neighbors per unique sequence, prunes edges below `--min-similarity`, and symmetrizes to an undirected weighted graph.
 4. **Parallel CPM Leiden (`leiden-rs`)** — Clusters using the Constant Potts Model (avoiding Modularity's resolution limit so rare taxa are judged by the same local density bar regardless of dataset size).
 5. **Representative consensus (`spoars`), post-POA alignment merge, de novo chimera removal, & count table** — Selects the top `--poa-reads` centroid-closest unique sequences per micro-cluster (preserving phased templates when exact read multiplicity already meets `--poa-reads`), runs parallel SIMD POA (`--rep-mode poa`) or single-read medoid selection (`--rep-mode medoid`), merges over-split representatives whose pairwise alignment identity meets `--merge-identity` (default `0.995`, prefiltered by k-mer centroid cosine), and removes post-POA PCR bimeras using abundance-skewed UCHIME scoring (`--chimera-min-score`, default `0.28`, writing removed sequences to `chimeras.fasta`).
 
 ## Benchmarking & Parameter Tuning
 
-Scripts for preparing the ZymoBIOMICS D6331 (GutMock) synthetic/real benchmark suite and running CPU/GPU parameter grid searches with Raxtax taxonomic evaluation are documented in [scripts/README.md](scripts/README.md).
+Scripts for generating GTDB r232 synthetic mocks, downloading real ONT/HiFi mock communities, calibrating `--merge-identity`, running CPU/GPU parameter grid sweeps (phylogenetic + `minimap2` evaluation), and benchmarking against VSEARCH and Emu are documented in [scripts/README.md](scripts/README.md).
 
 ## Contributing
 

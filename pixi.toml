@@ -13,23 +13,32 @@ clippy = "cargo clippy --all-targets"
 [dependencies]
 rust = ">=1.100.0,<1.101"
 
-[feature.test]
+[feature.bench]
 channels = ["conda-forge", "bioconda"]
 
-[feature.test.dependencies]
+[feature.bench.dependencies]
 python = ">=3.12,<3.13"
-matplotlib = ">=3.9"
+plotnine = "*"
+pandas = "*"
+numpy = "*"
+scipy = "*"
+cutadapt = "*"
 raxtax = "*"
 badread = ">=0.4.0"
 samtools = "*"
 seqkit = "*"
 seqtk = "*"
+emu = "*"
+minimap2 = ">=2.27"
+vsearch = "*"
+mafft = "*"
+fasttree = "*"
 
 [feature.dev.dependencies]
 commitizen = ">=4.10.0,<5"
 pre-commit = ">=4.4.0,<5"
 
-[feature.test.tasks]
+[feature.bench.tasks]
 install-primerpincer = "cargo install primerpincer"
 
 [feature.gpu]
@@ -52,6 +61,6 @@ clippy-gpu = "cargo clippy --all-targets --features gpu"
 
 [environments]
 default = { solve-group = "default" }
-test = { features = ["test"], solve-group = "test" }
+bench = { features = ["bench"], solve-group = "bench" }
 gpu = { features = ["gpu"], solve-group = "gpu" }
 dev = { features = ["dev"], solve-group = "default" }

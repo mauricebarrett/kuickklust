@@ -1,30 +1,20 @@
-mod ann;
-#[cfg(feature = "gpu")]
-mod ann_gpu;
-mod cli;
-mod cluster;
-mod consensus;
-mod encode;
-mod io;
-mod log;
-
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use crate::ann::{build_ann_index, resolve_processor};
-use crate::cli::Args;
-use crate::cluster::cluster_graph;
-use crate::consensus::{
+use kuickklust::ann::{build_ann_index, resolve_processor};
+use kuickklust::cli::Args;
+use kuickklust::cluster::cluster_graph;
+use kuickklust::consensus::{
     build_output_clusters, merge_output_clusters_by_identity, remove_chimeric_clusters,
 };
-use crate::encode::{KmerSpec, encode_dataset};
-use crate::io::{
+use kuickklust::encode::{EXACT_DENSE_DIM_LIMIT, KmerSpec, encode_dataset};
+use kuickklust::io::{
     load_dataset, resolve_samples, write_assignments_tsv, write_chimeras_fasta, write_counts_tsv,
     write_representatives_fasta,
 };
-use crate::log::RunLogger;
+use kuickklust::log::RunLogger;
 
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -60,13 +50,14 @@ fn main() -> Result<()> {
         args.seed
     ))?;
     logger.line(&format!(
-        "params: preset={:?} kmer_weight={} rbf_bins={} rbf_sigma_scale={} vector_dim={} min_df={} neighbors={} min_similarity={} resolution={} merge_identity={} chimera_min_score={} min_cluster_size={} processor={:?} rep_mode={:?} poa_reads={}",
+        "params: preset={:?} kmer_weight={} rbf_bins={} rbf_sigma_scale={} vector_dim={} min_df={} idf_mode={:?} neighbors={} min_similarity={} resolution={} merge_identity={} chimera_min_score={} min_cluster_size={} processor={:?} rep_mode={:?} poa_reads={}",
         args.preset,
         kmer_weight,
         rbf_bins,
         args.rbf_sigma_scale,
         vector_dim,
         args.min_df,
+        args.idf_mode,
         args.neighbors,
         min_similarity,
         args.resolution,
@@ -80,7 +71,7 @@ fn main() -> Result<()> {
     if auto_sketch {
         logger.line(&format!(
             "note: auto-selected --vector-dim {vector_dim} CountSketch for dense ANN (exact_dim={exact_dim} > {})",
-            crate::encode::EXACT_DENSE_DIM_LIMIT
+            EXACT_DENSE_DIM_LIMIT
         ))?;
     }
 
@@ -124,15 +115,16 @@ fn main() -> Result<()> {
 
     // Stage 2: Spaced Gaussian-RBF k-mer encoding (exact dense or CountSketch).
     let t2 = Instant::now();
-    let embeddings = encode_dataset(&dataset, &spec, args.min_df, args.seed);
+    let embeddings = encode_dataset(&dataset, &spec, args.min_df, args.idf_mode, args.seed);
     logger.stage(&format!(
-        "stage 2 (RBF encode) done in {:.2}s: repr={}, dim={}, active_words={}/{} (min_df={}), zero_norm_seqs={}",
+        "stage 2 (RBF encode) done in {:.2}s: repr={}, dim={}, active_words={}/{} (min_df={}, idf={:?}), zero_norm_seqs={}",
         t2.elapsed().as_secs_f64(),
         embeddings.repr_label(spec.mode),
         embeddings.dim,
         embeddings.active_words,
         embeddings.total_words,
         args.min_df,
+        args.idf_mode,
         embeddings.zero_norm_count
     ))?;
 

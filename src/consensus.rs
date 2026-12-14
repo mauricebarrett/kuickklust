@@ -135,7 +135,7 @@ pub fn build_output_clusters(
 }
 
 /// Pairwise global alignment identity excluding leading/trailing overhangs (`vsearch --iddef 2` style).
-fn pairwise_alignment_identity(
+pub fn pairwise_alignment_identity(
     engine: &mut SimdEngine,
     seq_a: &[u8],
     graph_a: &Graph,

@@ -1,150 +1,93 @@
 #!/usr/bin/env python3
-"""Parameter grid search for kuickklust with pure raxtax classification and stacked barplots."""
+"""Dataset-agnostic parameter grid sweep for kuickklust with phylogenetic & minimap2 evaluation."""
+
+from __future__ import annotations
 
 import argparse
 import csv
 import itertools
 import math
-import re
+import os
+import shutil
 import statistics
 import subprocess
-import time
+import sys
 from pathlib import Path
 
-_RE_STAGE3 = re.compile(r"stage 3 .*?done in (?P<t>[0-9.]+)s:.*?isolated=(?P<iso>\d+)")
-_RE_STAGE4 = re.compile(r"stage 4 .*?done in (?P<t>[0-9.]+)s:.*?clustered_reads=\d+/(?P<tot>\d+)")
-_RE_CHIMERAS = re.compile(r"chimeras=(?P<n>\d+)\s+\((?P<reads>\d+)\s+reads")
-_RE_FINISHED = re.compile(r"kuickklust finished in (?P<t>[0-9.]+)s")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bench_lib import (  # noqa: E402
+    DatasetSpec,
+    bray_curtis,
+    classify_fasta_minimap2,
+    ensure_minimap2_index,
+    evaluate_dataset_phylogeny,
+    load_dataset_spec,
+    load_emu_db,
+    load_gold_standard,
+    load_truth_operons,
+    normalize_profile,
+    parse_counts_tsv,
+    parse_kuickklust_log,
+    save_stacked_barplot,
+    write_tsv,
+)
 
-_SPECIES_PALETTE = [
-    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-    "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#aec7e8",
-    "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5", "#9edae5",
-    "#393b79",
-]
-_COLOR_OTHER = "#bdbdbd"
-_COLOR_UNASSIGNED = "#525252"
-
-DEFAULT_KMER_WEIGHTS: list[int] = [8]
-DEFAULT_RBF_BINS: list[int] = [2, 4]
-DEFAULT_VECTOR_DIMS: list[int] = [2048]
-DEFAULT_MIN_SIMILARITIES: list[float] = [0.60, 0.65, 0.70]
-DEFAULT_RESOLUTIONS: list[float] = [0.0003, 0.001]
-DEFAULT_MERGE_IDENTITIES: list[float] = [0.985, 0.99, 0.995]
-DEFAULT_CHIMERA_MIN_SCORES: list[float] = [0.28]
-
-TIER_INPUTS: dict[str, str] = {
-    "sup_99pct": "synthetic/sup_99pct",
-    "real_trimmed": "real_trimmed",
-    "hifi_998pct": "synthetic/hifi_998pct",
-    "perfect_0pct": "synthetic/perfect_0pct",
+ALL_IDF_MODES = ["dataset", "dataset-sqrt", "none"]
+DEFAULT_IDF_MODES = ["dataset-sqrt"]
+DEFAULT_KMER_WEIGHTS = [8]
+DEFAULT_RBF_BINS = [2]
+DEFAULT_VECTOR_DIMS = [2048]
+DEFAULT_MIN_SIMILARITIES = [0.65, 0.70, 0.75, 0.80, 0.85]
+DEFAULT_RESOLUTIONS = [0.0003, 0.001, 0.003]
+DEFAULT_MERGE_IDENTITIES = [0.995]
+DEFAULT_CHIMERA_MIN_SCORES = [0.28]
+_IDF_SHORT = {"dataset": "ds", "dataset-sqrt": "sqrt", "none": "none"}
+_PHYLO_ROUND = {
+    "pct_reads_in_tree": 2,
+    "weighted_unifrac": 5, "weighted_unifrac_raw": 5, "unweighted_unifrac": 5,
+    "true_pd": 4, "obs_pd": 4, "delta_pd": 4,
+    "patristic_wmean": 5, "patristic_wmedian": 5, "patristic_wp95": 5, "patristic_max": 5,
+    "msa_id_wmean_pct": 3, "msa_id_wmedian_pct": 3, "msa_id_min_pct": 3,
+    "pct_reads_ge99p9_id": 2, "pct_reads_ge99p0_id": 2,
+    "rep_mean_wunifrac": 5,
 }
 
 
-def parse_raxtax_tsv(tsv_path: Path) -> dict[str, dict]:
-    """Parse `raxtax --tsv` (`id, (rank, conf)..., local_sig, global_sig, seq`) into `cluster_id -> best hit`."""
-    hits: dict[str, dict] = {}
-    with tsv_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            cols = line.rstrip("\r\n").split("\t")
-            cluster_id = cols[0].split(";")[0]
-            local_sig, global_sig = float(cols[-3]), float(cols[-2])
-            ranks = [(cols[i], float(cols[i + 1])) for i in range(1, len(cols) - 3, 2)]
-            genus = next((n[3:] for n, _ in ranks if n.startswith("g__")), "")
-            species, species_conf = next(((n[3:], c) for n, c in ranks if n.startswith("s__")), ("", 0.0))
-            prev = hits.get(cluster_id)
-            if prev is None or (species_conf, local_sig) > (prev["species_conf"], prev["local_signal"]):
-                hits[cluster_id] = {
-                    "lineage": ";".join(n for n, _ in ranks),
-                    "genus": genus,
-                    "species": species,
-                    "species_conf": species_conf,
-                    "local_signal": local_sig,
-                    "global_signal": global_sig,
-                }
-    return hits
-
-
-def save_stacked_barplot(
-    col_labels: list[str],
-    counts_by_column: list[dict],
-    out_path: Path,
+def build_grid_points(
     *,
-    title: str,
-    top_annotations: list[str] | None = None,
-) -> None:
-    import matplotlib
+    idf_modes: list[str],
+    kmer_weights: list[int],
+    rbf_bins: list[int],
+    vector_dims: list[int],
+    min_similarities: list[float],
+    resolutions: list[float],
+    merge_identities: list[float],
+    chimera_min_scores: list[float],
+) -> list[dict]:
+    return [
+        {
+            "idf_mode": idf, "kmer_weight": w, "rbf_bins": b, "vector_dim": d,
+            "min_similarity": s, "resolution": r, "merge_identity": m, "chimera_min_score": c,
+        }
+        for idf, w, b, d, s, r, m, c in itertools.product(
+            idf_modes, kmer_weights, rbf_bins, vector_dims,
+            min_similarities, resolutions, merge_identities, chimera_min_scores,
+        )
+    ]
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
-    norm_cols = []
-    totals: dict[str, float] = {}
-    has_unassigned = False
-    for col in counts_by_column:
-        col_sum = sum(col.values())
-        col_pct = {sp: 100.0 * v / col_sum for sp, v in col.items() if v > 0}
-        norm_cols.append(col_pct)
-        for sp, pct in col_pct.items():
-            if sp == "Unassigned":
-                has_unassigned = True
-            else:
-                totals[sp] = totals.get(sp, 0.0) + pct
-
-    ranked = sorted(totals, key=lambda s: (-totals[s], s))
-    other_species = set(ranked[16:])
-    taxa_order = list(ranked[:16])
-    if other_species:
-        taxa_order.append("Other")
-    if has_unassigned:
-        taxa_order.append("Unassigned")
-
-    pct_series = {t: [0.0] * len(col_labels) for t in taxa_order}
-    for col_idx, col_pct in enumerate(norm_cols):
-        for sp, pct in col_pct.items():
-            bucket = "Unassigned" if sp == "Unassigned" else ("Other" if sp in other_species else sp)
-            pct_series[bucket][col_idx] += pct
-
-    fig_w = max(7.5, min(38.0, 0.68 * len(col_labels) + 4.5))
-    fig, ax = plt.subplots(figsize=(fig_w, 5.5))
-    x = list(range(len(col_labels)))
-    bottoms = [0.0] * len(col_labels)
-
-    color_idx = 0
-    for taxon in taxa_order:
-        if taxon == "Other":
-            color = _COLOR_OTHER
-        elif taxon == "Unassigned":
-            color = _COLOR_UNASSIGNED
-        else:
-            color = _SPECIES_PALETTE[color_idx % len(_SPECIES_PALETTE)]
-            color_idx += 1
-        vals = pct_series[taxon]
-        ax.bar(x, vals, bottom=bottoms, width=0.72, label=taxon, color=color, edgecolor="white", linewidth=0.3)
-        bottoms = [b + v for b, v in zip(bottoms, vals)]
-
-    ann_fs = 6.0 if len(col_labels) > 40 else 7.5
-    if top_annotations:
-        for xi, note in zip(x, top_annotations):
-            ax.text(xi, 101.2, note, ha="center", va="bottom", fontsize=ann_fs, color="#333333")
-
-    ax.set_xticks(x)
-    rotation = 0 if len(col_labels) <= 8 and max(len(lbl) for lbl in col_labels) <= 10 else 35
-    ax.set_xticklabels(
-        col_labels,
-        rotation=rotation,
-        ha="center" if rotation == 0 else "right",
-        fontsize=7.0 if len(col_labels) > 40 else 8.5,
+def point_tag(pt: dict) -> str:
+    return (
+        f"w{pt['kmer_weight']}_b{pt['rbf_bins']}_d{pt['vector_dim']}_idf-{pt['idf_mode']}"
+        f"_sim{pt['min_similarity']:g}_res{pt['resolution']:g}_id{pt['merge_identity']:g}_ch{pt['chimera_min_score']:g}"
     )
-    ax.set_ylim(0, 108 if top_annotations else 102)
-    ax.set_ylabel("Relative abundance (%)")
-    ax.set_title(title, fontsize=10.5, pad=10)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=False, fontsize=8, title="Species", title_fontsize=8.5)
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=180, bbox_inches="tight")
-    plt.close(fig)
+
+
+def point_label(pt: dict) -> str:
+    return (
+        f"{_IDF_SHORT[pt['idf_mode']]} w{pt['kmer_weight']} b{pt['rbf_bins']}\n"
+        f"s{pt['min_similarity']:g} r{pt['resolution']:g} id{pt['merge_identity']:g}"
+    )
 
 
 def summarize_run(
@@ -152,114 +95,85 @@ def summarize_run(
     tag: str,
     run_dir: Path,
     *,
-    min_species_conf: float,
-    raxtax_sec: float,
-    gold: dict[str, float],
-) -> tuple[dict, dict[str, int]]:
-    log_text = (run_dir / "kuickklust.log").read_text(encoding="utf-8")
-    m3 = _RE_STAGE3.search(log_text)
-    m4 = _RE_STAGE4.search(log_text)
-    m_chim = _RE_CHIMERAS.search(log_text)
-    m_fin = _RE_FINISHED.search(log_text)
+    hits: dict[str, dict],
+    mm_meta: dict,
+    gold_norm: dict[str, float] | None,
+) -> tuple[dict, dict[str, float], list[str], list[tuple[str, list[int]]]]:
+    parsed = parse_kuickklust_log(run_dir / "kuickklust.log")
+    hnsw_sec = float(parsed["hnsw_sec"])
+    isolated_nodes = int(parsed["isolated_nodes"])
+    leiden_sec = float(parsed["leiden_sec"])
+    total_reads = int(parsed["total_reads"])
+    chimeras_removed = int(parsed["chimeras_removed"])
+    chimera_reads = int(parsed["chimera_reads"])
+    kuickklust_sec = float(parsed["kuickklust_sec"])
 
-    hnsw_sec = float(m3.group("t"))
-    isolated_nodes = int(m3.group("iso"))
-    leiden_sec = float(m4.group("t"))
-    total_reads = int(m4.group("tot"))
-    chimeras_removed = int(m_chim.group("n")) if m_chim else 0
-    chimera_reads = int(m_chim.group("reads")) if m_chim else 0
-    kuickklust_sec = float(m_fin.group("t"))
+    sample_names, count_rows = parse_counts_tsv(run_dir / "counts.tsv")
 
-    with (run_dir / "counts.tsv").open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.reader(fh, delimiter="\t")
-        sample_names = next(reader)[1:]
-        count_rows = [(row[0], [int(x) for x in row[1:]]) for row in reader]
-
-    tax_hits = parse_raxtax_tsv(run_dir / "raxtax" / "raxtax.tsv")
-
-    species_by_sample: dict[str, list[int]] = {}
+    species_reads: dict[str, float] = {}
     species_clusters: dict[str, int] = {}
-    species_reads: dict[str, int] = {}
-    all_species: set[str] = set()
-    conf_species: set[str] = set()
+    per_sample_species: dict[str, list[int]] = {}
     cluster_totals: list[int] = []
-    species_confs: list[float] = []
-    weighted_conf_num = 0.0
-    clustered_reads = 0
+    identities: list[float] = []
+    w_id_num = 0.0
+    conf_species: set[str] = set()
 
-    with (run_dir / "cluster_taxonomy.tsv").open("w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh, delimiter="\t")
-        w.writerow(["cluster_id", "total_reads", "species", "species_conf", "genus", "lineage", "local_signal", "global_signal", *sample_names])
-        for cluster_id, per_sample in count_rows:
-            total = sum(per_sample)
-            clustered_reads += total
-            cluster_totals.append(total)
+    with (run_dir / "cluster_taxonomy.tsv").open("w", encoding="utf-8", newline="") as out_fh:
+        w = csv.writer(out_fh, delimiter="\t")
+        w.writerow(["cluster_id", "total_reads", "species", "identity", "consensus_frac", "n_top_hits", "genus", "lineage"])
+        for cid, s_counts in count_rows:
+            tot = sum(s_counts)
+            cluster_totals.append(tot)
+            h = hits.get(cid)
+            if h is not None:
+                sp, ident, cfrac, ntop, genus, lineage = (
+                    h["species"], float(h["identity"]), float(h["consensus_frac"]), int(h["n_top_hits"]), h["genus"], h["lineage"],
+                )
+                conf_species.add(sp)
+            else:
+                sp, ident, cfrac, ntop, genus, lineage = "Unassigned", 0.0, 0.0, 0, "", ""
+            identities.append(ident)
+            w_id_num += ident * tot
+            species_reads[sp] = species_reads.get(sp, 0.0) + tot
+            species_clusters[sp] = species_clusters.get(sp, 0) + 1
+            vec = per_sample_species.setdefault(sp, [0] * len(sample_names))
+            for i, c in enumerate(s_counts):
+                vec[i] += c
+            w.writerow([cid, tot, sp, f"{ident:.4f}", f"{cfrac:.3f}", ntop, genus, lineage])
 
-            hit = tax_hits[cluster_id]
-            raw_sp = hit["species"]
-            conf = hit["species_conf"]
-            if raw_sp:
-                all_species.add(raw_sp)
-            species_confs.append(conf)
-            weighted_conf_num += conf * total
+    clustered_reads = sum(cluster_totals)
+    pct_clustered = 100.0 * clustered_reads / max(1, total_reads)
+    n_clusters = len(cluster_totals)
+    n_sp_conf = len(conf_species)
+    cl_per_sp = n_clusters / n_sp_conf if n_sp_conf else 0.0
 
-            assigned = raw_sp if (raw_sp and conf >= min_species_conf) else "Unassigned"
-            if assigned != "Unassigned":
-                conf_species.add(assigned)
+    with (run_dir / "species_counts.tsv").open("w", encoding="utf-8", newline="") as sf:
+        w = csv.writer(sf, delimiter="\t")
+        w.writerow(["species", "total_reads", "n_clusters", *sample_names])
+        for sp, rds in sorted(species_reads.items(), key=lambda kv: (-kv[1], kv[0])):
+            w.writerow([sp, int(rds), species_clusters[sp], *per_sample_species[sp]])
 
-            acc = species_by_sample.setdefault(assigned, [0] * len(sample_names))
-            for idx, cnt in enumerate(per_sample):
-                acc[idx] += cnt
-            species_clusters[assigned] = species_clusters.get(assigned, 0) + 1
-            species_reads[assigned] = species_reads.get(assigned, 0) + total
+    obs_norm = normalize_profile(species_reads, drop_unassigned=True)
+    if gold_norm:
+        bc = bray_curtis(gold_norm, obs_norm)
+        hits_gold = sum(1 for sp in gold_norm if sp in conf_species)
+        recall_str = f"{hits_gold}/{len(gold_norm)}"
+        fp_pct = 100.0 * sum(v for sp, v in obs_norm.items() if sp not in gold_norm)
+    else:
+        bc, recall_str, fp_pct = float("nan"), "NA", float("nan")
 
-            w.writerow([
-                cluster_id, total, assigned, f"{conf:.4f}", hit["genus"], hit["lineage"],
-                f"{hit['local_signal']:.4f}", f"{hit['global_signal']:.4f}", *per_sample,
-            ])
-
-    sorted_species = sorted(species_by_sample.items(), key=lambda item: (-sum(item[1]), item[0]))
-    with (run_dir / "species_counts.tsv").open("w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh, delimiter="\t")
-        w.writerow(["species", "n_clusters", "total_reads", *sample_names])
-        for sp_name, per_sample in sorted_species:
-            w.writerow([sp_name, species_clusters[sp_name], sum(per_sample), *per_sample])
-
-    n_clusters = len(count_rows)
-    n_species_conf = len(conf_species)
-    pct_clustered = 100.0 * clustered_reads / total_reads
-    clusters_per_species = n_clusters / n_species_conf
-    pct_top_n = 100.0 * sum(sorted(cluster_totals, reverse=True)[:n_species_conf]) / total_reads
-
-    obs_sp_pct = {sp: 100.0 * cnt / clustered_reads for sp, cnt in species_reads.items()}
-    bc_keys = set(obs_sp_pct) | set(gold)
-    bray_curtis = round(
-        sum(abs(obs_sp_pct.get(k, 0.0) - gold.get(k, 0.0)) for k in bc_keys)
-        / sum(obs_sp_pct.get(k, 0.0) + gold.get(k, 0.0) for k in bc_keys),
-        4,
-    )
-    fp_reads = sum(cnt for sp, cnt in species_reads.items() if sp != "Unassigned" and sp not in gold)
-    false_positive_pct = round(100.0 * fp_reads / clustered_reads, 3)
-    gold_recall = f"{len(conf_species & set(gold))}/{len(gold)}"
-
-    per_sample_dicts = [
-        dict(gold),
-        *[
-            {sp: counts[i] for sp, counts in species_by_sample.items() if counts[i] > 0}
-            for i in range(len(sample_names))
-        ],
+    col_labels = (["Expected\n(Gold)"] if gold_norm else []) + [s if len(s) <= 20 else s[:19] + "…" for s in sample_names]
+    col_dicts = ([dict(gold_norm)] if gold_norm else []) + [
+        {sp: vec[i] for sp, vec in per_sample_species.items() if vec[i] > 0}
+        for i in range(len(sample_names))
     ]
-    sample_labels = [s if len(s) <= 20 else s[:19] + "…" for s in sample_names]
+    bc_lbl = f", BC={bc:.4f}" if not math.isnan(bc) else ""
     save_stacked_barplot(
-        ["Expected\n(Gold)", *sample_labels],
-        per_sample_dicts,
+        col_labels,
+        col_dicts,
         run_dir / "species_barplot.png",
-        title=f"{tag}  ({n_clusters} clusters, {n_species_conf} species, {pct_clustered:.1f}% reads, BC={bray_curtis:.4f})",
+        title=f"{tag} ({n_clusters} cl, {n_sp_conf} sp, {pct_clustered:.1f}% rds{bc_lbl})",
     )
-
-    cluster_shannon = -sum((c / clustered_reads) * math.log(c / clustered_reads) for c in cluster_totals)
-    species_shannon = -sum((c / clustered_reads) * math.log(c / clustered_reads) for c in species_reads.values())
-    breakdown = "; ".join(f"{sp}({species_clusters[sp]}:{species_reads[sp]})" for sp, _ in sorted_species[:15])
 
     row = {
         "tag": tag,
@@ -271,55 +185,241 @@ def summarize_run(
         "n_clusters": n_clusters,
         "chimeras_removed": chimeras_removed,
         "chimera_reads": chimera_reads,
-        "n_species_total": len(all_species),
-        "n_species_conf": n_species_conf,
-        "clusters_per_species": round(clusters_per_species, 3),
-        "pct_reads_in_top_n_species": round(pct_top_n, 2),
-        "bray_curtis": bray_curtis,
-        "gold_recall": gold_recall,
-        "false_positive_pct": false_positive_pct,
-        "cluster_shannon": round(cluster_shannon, 4),
-        "species_shannon": round(species_shannon, 4),
-        "median_species_conf": round(statistics.median(species_confs), 4),
-        "read_weighted_species_conf": round(weighted_conf_num / clustered_reads, 4),
+        "n_species_conf": n_sp_conf,
+        "clusters_per_species": round(cl_per_sp, 3),
+        "bray_curtis": round(bc, 5) if not math.isnan(bc) else float("nan"),
+        "gold_recall": recall_str,
+        "false_positive_pct": round(fp_pct, 4) if not math.isnan(fp_pct) else float("nan"),
+        "median_identity": round(statistics.median(identities), 4) if identities else 0.0,
+        "read_weighted_identity": round(w_id_num / max(1, clustered_reads), 4),
+        "tied_clusters": int(mm_meta.get("tied_clusters", 0)),
         "kuickklust_sec": round(kuickklust_sec, 2),
         "hnsw_sec": round(hnsw_sec, 2),
         "leiden_sec": round(leiden_sec, 2),
-        "raxtax_sec": round(raxtax_sec, 2),
-        "species_breakdown": breakdown,
+        "align_sec": round(float(mm_meta.get("align_sec", 0.0)), 2),
     }
-    return row, species_reads
+    return row, species_reads, sample_names, count_rows
 
 
-def rank_key(tier: str, row: dict) -> tuple:
-    recall_hits = int(row["gold_recall"].split("/", 1)[0])
-    bad_fp = row["false_positive_pct"] >= 0.5
-    bad_capture = row["pct_clustered"] < 85.0
+def _finite(val: object, default: float) -> float:
+    return float(val) if isinstance(val, (int, float)) and math.isfinite(val) else default
+
+
+def rank_key(kind: str, row: dict) -> tuple:
+    if "weighted_unifrac" in row:
+        total_reads = max(1, int(row["total_reads"]))
+        bad_cap = ((int(row["clustered_reads"]) + int(row["chimera_reads"])) / total_reads) < 0.85
+        wuf = _finite(row.get("weighted_unifrac"), 1.0)
+        uuf = _finite(row.get("unweighted_unifrac"), 1.0)
+        pat = _finite(row.get("patristic_wmean"), 1.0)
+        msa_id = _finite(row.get("msa_id_wmedian_pct"), 0.0)
+        return (bad_cap, round(wuf, 4), round(uuf, 3), round(pat, 5), -round(msa_id, 2), float(row["kuickklust_sec"]))
+
+    recall_hits = int(row["gold_recall"].split("/", 1)[0]) if "/" in str(row["gold_recall"]) else row["n_species_conf"]
+    fp = _finite(row["false_positive_pct"], 0.0)
+    bc = _finite(row["bray_curtis"], 1.0)
+    bad_fp = fp >= 0.5
+    bad_cap = row["pct_clustered"] < 85.0
     excess_split = max(0.0, row["clusters_per_species"] - 1.0)
-    if tier == "real_trimmed":
-        return (
-            bad_fp,
-            bad_capture,
-            -recall_hits,
-            round(row["false_positive_pct"], 2),
-            round(excess_split, 2),
-            -row["pct_clustered"],
-            row["kuickklust_sec"],
+    if kind == "real":
+        return (bad_fp, bad_cap, -recall_hits, round(fp, 2), round(excess_split, 2), -row["pct_clustered"], row["kuickklust_sec"])
+    return (bad_fp, bad_cap, -recall_hits, round(bc + 0.005 * excess_split, 4), bc, row["kuickklust_sec"])
+
+
+def plot_grid_phylo_summary(rows: list[dict], labels: list[str], out_path: Path, *, title: str) -> None:
+    """Render a 4-panel phylogenetic grid-sweep summary via plotnine."""
+    if not rows:
+        return
+    os.environ["MPLBACKEND"] = "Agg"
+    os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib-kuickklust")
+    import pandas as pd
+    from plotnine import (
+        aes,
+        element_blank,
+        element_line,
+        element_text,
+        facet_wrap,
+        geom_line,
+        geom_point,
+        ggplot,
+        labs,
+        theme,
+        theme_minimal,
+    )
+
+    x_labels = labels if len(set(labels)) == len(labels) else [r["tag"] for r in rows]
+    panels = [
+        ("weighted_unifrac", "A. Weighted UniFrac (lower = better)"),
+        ("unweighted_unifrac", "B. Unweighted UniFrac (lower = better)"),
+        ("patristic_wmean", "C. Patristic Distance to Truth (lower = better)"),
+        ("msa_id_wmedian_pct", "D. Median MSA Consensus Identity % (higher = better)"),
+    ]
+    recs = []
+    for r, lbl in zip(rows, x_labels):
+        for key, panel_lbl in panels:
+            v = r.get(key)
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                recs.append({"point": lbl, "metric": panel_lbl, "value": float(v)})
+    if not recs:
+        return
+
+    df = pd.DataFrame(recs)
+    df["point"] = pd.Categorical(df["point"], categories=x_labels, ordered=True)
+    df["metric"] = pd.Categorical(df["metric"], categories=[lbl for _, lbl in panels], ordered=True)
+
+    p = ggplot(df, aes("point", "value"))
+    if len(rows) > 1:
+        p = p + geom_line(aes(group=1), color="#1f77b4", alpha=0.55, size=0.8)
+    p = (
+        p
+        + geom_point(color="#1f77b4", size=2.4)
+        + facet_wrap("~metric", scales="free_y", ncol=2)
+        + labs(x="", y="", title=title)
+        + theme_minimal(base_size=10)
+        + theme(
+            axis_text_x=element_text(rotation=25, ha="right"),
+            axis_line=element_line(color="#333333", size=0.6),
+            axis_ticks=element_line(color="#333333", size=0.5),
+            panel_grid_minor=element_blank(),
+            figure_size=(max(10.5, min(32.0, 0.75 * len(rows) + 5.0)), 7.6),
         )
-    composite = round(row["bray_curtis"] + 0.005 * excess_split, 4)
-    return (bad_fp, bad_capture, -recall_hits, composite, row["bray_curtis"], row["kuickklust_sec"])
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    p.save(str(out_path), dpi=180, verbose=False, limitsize=False)
+
+
+def run_dataset_sweep(
+    ds: DatasetSpec,
+    out_dir: Path,
+    points: list[dict],
+    *,
+    mm_target: Path,
+    tid_to_tax: dict[str, tuple[str, str, str]],
+    args: argparse.Namespace,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gold_norm = load_gold_standard(ds.gold_path) if ds.gold_path else None
+    truth_recs, truth_weights = load_truth_operons(ds)
+    rows: list[dict] = []
+    arm_runs: dict[str, dict] = {}
+    pooled_cols = [dict(gold_norm)] if gold_norm else []
+    labels = ["Expected\n(Gold)"] if gold_norm else []
+    pt_labels: list[str] = []
+
+    print(f"\n=== [{ds.name}] {len(points)} point(s) -> {out_dir} (processor={args.processor}) ===", flush=True)
+    for idx, pt in enumerate(points, start=1):
+        tag = point_tag(pt)
+        run_dir = out_dir / tag
+        run_dir.mkdir(parents=True, exist_ok=True)
+        print(f"  [{ds.name} {idx}/{len(points)}] {tag}", flush=True)
+
+        if args.force or not all((run_dir / f).exists() for f in ("representatives.fasta", "chimeras.fasta", "counts.tsv", "kuickklust.log")):
+            subprocess.run(
+                [
+                    str(args.binary), "-i", str(ds.reads_dir), "-o", str(run_dir),
+                    "--idf-mode", pt["idf_mode"],
+                    "--kmer-weight", str(pt["kmer_weight"]), "--rbf-bins", str(pt["rbf_bins"]),
+                    "--vector-dim", str(pt["vector_dim"]), "--min-similarity", str(pt["min_similarity"]),
+                    "--resolution", str(pt["resolution"]), "--merge-identity", str(pt["merge_identity"]),
+                    "--chimera-min-score", str(pt["chimera_min_score"]),
+                    "--processor", args.processor, "-t", str(args.threads),
+                ],
+                check=True,
+            )
+
+        hits, mm_meta = classify_fasta_minimap2(
+            reps_fasta=run_dir / "representatives.fasta",
+            target_path=mm_target,
+            tid_to_tax=tid_to_tax,
+            out_dir=run_dir,
+            minimap2_bin=args.minimap2_bin,
+            threads=args.threads,
+            min_identity=args.min_identity,
+            force=args.force,
+        )
+
+        row, pooled_sp, sample_names, count_rows = summarize_run(pt, tag, run_dir, hits=hits, mm_meta=mm_meta, gold_norm=gold_norm)
+        rows.append(row)
+        arm_runs[tag] = {"reps_fasta": run_dir / "representatives.fasta", "count_rows": count_rows, "samples": sample_names}
+        pooled_cols.append(pooled_sp)
+        lbl = point_label(pt)
+        labels.append(lbl)
+        pt_labels.append(lbl)
+
+        ranked = sorted(rows, key=lambda r: rank_key(ds.kind, r))
+        write_tsv(out_dir / "grid_summary.tsv", rows)
+        write_tsv(out_dir / "grid_ranked.tsv", ranked)
+        print(f"    -> BC={row['bray_curtis']} recall={row['gold_recall']} FP={row['false_positive_pct']}% cl={row['n_clusters']} cap={row['pct_clustered']}% t={row['kuickklust_sec']}s", flush=True)
+
+    if truth_recs:
+        print(f"  [{ds.name}] evaluating joint phylogeny ({len(arm_runs)} points, max_reps={args.max_phylo_reps}) ...", flush=True)
+        phylo_by_arm, _ = evaluate_dataset_phylogeny(
+            phylo_dir=out_dir / "phylo",
+            truth_recs=truth_recs,
+            truth_weights=truth_weights,
+            arm_runs=arm_runs,
+            max_phylo_reps=args.max_phylo_reps,
+            mafft_bin=args.mafft_bin,
+            fasttree_bin=args.fasttree_bin,
+            threads=args.threads,
+            force=args.force,
+        )
+        if phylo_by_arm:
+            for r in rows:
+                pm = phylo_by_arm.get(r["tag"])
+                if pm:
+                    r.update({k: (round(v, _PHYLO_ROUND.get(k, 5)) if math.isfinite(v) else float("nan")) for k, v in pm.items()})
+            plot_grid_phylo_summary(
+                rows,
+                pt_labels,
+                out_dir / "grid_phylo_summary.png",
+                title=f"KuickKlust Grid Sweep ({ds.name}) — Phylogenetic Evaluation",
+            )
+
+    ranked = sorted(rows, key=lambda r: rank_key(ds.kind, r))
+    write_tsv(out_dir / "grid_summary.tsv", rows)
+    write_tsv(out_dir / "grid_ranked.tsv", ranked)
+
+    anns = ["Gold"] if gold_norm else []
+    for row in rows:
+        wuf = row.get("weighted_unifrac")
+        if isinstance(wuf, (int, float)) and math.isfinite(wuf):
+            sub = f"\nwUF={wuf:.3f}"
+        elif isinstance(row["bray_curtis"], (int, float)) and math.isfinite(row["bray_curtis"]):
+            sub = f"\nBC={row['bray_curtis']:.3f}"
+        else:
+            sub = ""
+        anns.append(f"{row['n_clusters']}c/{row['n_species_conf']}s{sub}")
+
+    save_stacked_barplot(
+        labels,
+        pooled_cols,
+        out_dir / "grid_species_barplot.png",
+        title=f"KuickKlust Grid Sweep ({ds.name}) — Pooled Species Composition",
+        top_annotations=anns,
+    )
+    best = ranked[0]
+    phylo_txt = (
+        f"wUF={best['weighted_unifrac']}, uUF={best['unweighted_unifrac']}, MSA={best['msa_id_wmedian_pct']}%, "
+        if "weighted_unifrac" in best
+        else ""
+    )
+    print(f"Top [{ds.name}]: {best['tag']} ({phylo_txt}BC={best['bray_curtis']}, recall={best['gold_recall']}, FP={best['false_positive_pct']}%)", flush=True)
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Run a resumable kuickklust parameter grid search across GutMock tiers.")
-    p.add_argument("-i", "--input", type=Path, required=True, help="Output directory from prepare_gutmock_benchmark.py")
-    p.add_argument("-d", "--raxtax-db", type=Path, required=True, help="Path to raxtax reference DB")
-    p.add_argument("-o", "--out-dir", type=Path, default=None, help="Output root directory (default: <input>/grid_search/<processor>)")
-    p.add_argument("-t", "--threads", type=int, default=32)
+    p = argparse.ArgumentParser(description="Dataset-agnostic parameter grid sweep for kuickklust (phylogenetic + minimap2 vs. Emu DB).")
+    p.add_argument("--datasets", type=Path, nargs="+", required=True, help="Prepared dataset directories (from generate_mock_data.py or download_real_data.py)")
+    p.add_argument("-d", "--emu-db", type=Path, required=True, help="GTDB r232 Emu DB dir (species_taxid.fasta & taxonomy.tsv)")
+    p.add_argument("-o", "--out-dir", type=Path, default=None, help="Output root directory")
     p.add_argument("--processor", choices=["cpu", "gpu"], default="cpu")
     p.add_argument("--binary", type=Path, default=Path("target/release/kuickklust"))
-    p.add_argument("--min-species-conf", type=float, default=0.5)
-    p.add_argument("--force", action="store_true", help="Re-run even if outputs already exist")
+    p.add_argument("--minimap2-bin", default="minimap2")
+    p.add_argument("--mafft-bin", default="mafft")
+    p.add_argument("--fasttree-bin", default="FastTreeMP" if shutil.which("FastTreeMP") else "FastTree")
+    p.add_argument("--max-phylo-reps", type=int, default=200)
+    p.add_argument("--min-identity", type=float, default=0.97)
+    p.add_argument("--idf-modes", choices=ALL_IDF_MODES, nargs="+", default=DEFAULT_IDF_MODES)
     p.add_argument("--kmer-weights", type=int, nargs="+", default=DEFAULT_KMER_WEIGHTS)
     p.add_argument("--rbf-bins", type=int, nargs="+", default=DEFAULT_RBF_BINS)
     p.add_argument("--vector-dims", type=int, nargs="+", default=DEFAULT_VECTOR_DIMS)
@@ -327,147 +427,31 @@ def main() -> None:
     p.add_argument("--resolutions", type=float, nargs="+", default=DEFAULT_RESOLUTIONS)
     p.add_argument("--merge-identities", type=float, nargs="+", default=DEFAULT_MERGE_IDENTITIES)
     p.add_argument("--chimera-min-scores", type=float, nargs="+", default=DEFAULT_CHIMERA_MIN_SCORES)
+    p.add_argument("-t", "--threads", type=int, default=32)
+    p.add_argument("--force", action="store_true")
     args = p.parse_args()
 
-    out_root = args.out_dir or (args.input / "grid_search" / args.processor)
+    if len(args.datasets) > 1 and args.out_dir is None:
+        p.error("--out-dir is required when sweeping multiple --datasets")
 
-    raw_gold: dict[str, float] = {}
-    with (args.input / "gold_standard.tsv").open("r", encoding="utf-8", newline="") as fh:
-        for r in csv.DictReader(fh, delimiter="\t"):
-            raw_gold[r["species"]] = raw_gold.get(r["species"], 0.0) + float(r["expected_pct"])
-    gold_sum = sum(raw_gold.values())
-    gold = {k: 100.0 * v / gold_sum for k, v in raw_gold.items()}
+    emu_fasta, tid_to_tax = load_emu_db(args.emu_db)
+    idx_root = args.out_dir if args.out_dir is not None else (load_dataset_spec(args.datasets[0]).root / "grid_search" / args.processor)
+    mm_target = ensure_minimap2_index(emu_fasta, idx_root / "_emu_db.mmi", minimap2_bin=args.minimap2_bin, threads=args.threads, force=args.force)
 
-    points = [
-        {
-            "kmer_weight": w,
-            "rbf_bins": bins,
-            "vector_dim": vdim,
-            "min_similarity": min_sim,
-            "resolution": res,
-            "merge_identity": merge_id,
-            "chimera_min_score": chim_score,
-        }
-        for w, bins, vdim, min_sim, res, merge_id, chim_score in itertools.product(
-            args.kmer_weights,
-            args.rbf_bins,
-            args.vector_dims,
-            args.min_similarities,
-            args.resolutions,
-            args.merge_identities,
-            args.chimera_min_scores,
-        )
-    ]
-
-    for tier, rel_input in TIER_INPUTS.items():
-        tier_in = args.input / rel_input
-        tier_out = out_root / tier
-        tier_out.mkdir(parents=True, exist_ok=True)
-        summary_path = tier_out / "grid_summary.tsv"
-        ranked_path = tier_out / "grid_ranked.tsv"
-
-        rows: list[dict] = []
-        pooled_by_point: list[dict] = [dict(gold)]
-        labels_by_point: list[str] = ["Expected\n(Gold)"]
-        annotations_by_point: list[str] = ["Gold\nBC=0.000"]
-
-        print(f"\n=== [{tier}] {len(points)} grid point(s) -> {tier_out} (processor={args.processor}) ===", flush=True)
-
-        for idx, point in enumerate(points, start=1):
-            tag = (
-                f"w{point['kmer_weight']}_b{point['rbf_bins']}_d{point['vector_dim']}"
-                f"_sim{point['min_similarity']:g}_res{point['resolution']:g}"
-                f"_id{point['merge_identity']:g}_ch{point['chimera_min_score']:g}"
-            )
-            print(f"\n[{tier} {idx}/{len(points)}] {tag}", flush=True)
-
-            run_dir = tier_out / tag
-            run_dir.mkdir(parents=True, exist_ok=True)
-            reps_fasta = run_dir / "representatives.fasta"
-            if args.force or not all((run_dir / f).exists() for f in ("representatives.fasta", "chimeras.fasta", "counts.tsv", "kuickklust.log")):
-                subprocess.run(
-                    [
-                        str(args.binary),
-                        "-i", str(tier_in),
-                        "-o", str(run_dir),
-                        "--kmer-weight", str(point["kmer_weight"]),
-                        "--rbf-bins", str(point["rbf_bins"]),
-                        "--vector-dim", str(point["vector_dim"]),
-                        "--min-similarity", str(point["min_similarity"]),
-                        "--resolution", str(point["resolution"]),
-                        "--merge-identity", str(point["merge_identity"]),
-                        "--chimera-min-score", str(point["chimera_min_score"]),
-                        "--processor", args.processor,
-                        "--threads", str(args.threads),
-                    ],
-                    check=True,
-                )
-
-            raxtax_dir = run_dir / "raxtax"
-            raxtax_sec = 0.0
-            if args.force or not (raxtax_dir / "raxtax.tsv").exists():
-                t0 = time.perf_counter()
-                subprocess.run(
-                    [
-                        "raxtax",
-                        "-d", str(args.raxtax_db),
-                        "-i", str(reps_fasta),
-                        "-o", str(raxtax_dir),
-                        "-t", str(args.threads),
-                        "--tsv",
-                        "--redo",
-                    ],
-                    check=True,
-                )
-                raxtax_sec = time.perf_counter() - t0
-
-            row, pooled_species = summarize_run(
-                point,
-                tag,
-                run_dir,
-                min_species_conf=args.min_species_conf,
-                raxtax_sec=raxtax_sec,
-                gold=gold,
-            )
-            rows.append(row)
-            pooled_by_point.append(pooled_species)
-            labels_by_point.append(
-                f"w{point['kmer_weight']} b{point['rbf_bins']} d{point['vector_dim']}\n"
-                f"s{point['min_similarity']:g} r{point['resolution']:g} id{point['merge_identity']:g} c{point['chimera_min_score']:g}"
-            )
-            annotations_by_point.append(f"{row['n_clusters']}c/{row['n_species_conf']}s\nBC={row['bray_curtis']:.3f}")
-
-            ranked_rows = sorted(rows, key=lambda r: rank_key(tier, r))
-            for out_tsv, data in ((summary_path, rows), (ranked_path, ranked_rows)):
-                with out_tsv.open("w", encoding="utf-8", newline="") as fh:
-                    w = csv.DictWriter(fh, fieldnames=list(data[0].keys()), delimiter="\t")
-                    w.writeheader()
-                    w.writerows(data)
-
-            print(
-                f"  -> BC={row['bray_curtis']} recall={row['gold_recall']} FP={row['false_positive_pct']}% "
-                f"clusters={row['n_clusters']} chim={row['chimeras_removed']}({row['chimera_reads']}r) "
-                f"species(conf)={row['n_species_conf']} ({row['clusters_per_species']} cl/sp) "
-                f"clustered={row['pct_clustered']}% time={row['kuickklust_sec']}s+{row['raxtax_sec']}s",
-                flush=True,
-            )
-
-        grid_plot = tier_out / "grid_species_barplot.png"
-        save_stacked_barplot(
-            labels_by_point,
-            pooled_by_point,
-            grid_plot,
-            title=f"KuickKlust Grid Search ({tier}) — Pooled Species Composition",
-            top_annotations=annotations_by_point,
-        )
-        best = ranked_rows[0]
-        print(
-            f"Top [{tier}]: {best['tag']} "
-            f"(BC={best['bray_curtis']}, recall={best['gold_recall']}, FP={best['false_positive_pct']}%, "
-            f"clustered={best['pct_clustered']}%, {best['clusters_per_species']} cl/sp)\n"
-            f"Wrote {len(rows)} grid result(s) to {summary_path}, {ranked_path}, and {grid_plot}",
-            flush=True,
-        )
+    points = build_grid_points(
+        idf_modes=args.idf_modes,
+        kmer_weights=args.kmer_weights,
+        rbf_bins=args.rbf_bins,
+        vector_dims=args.vector_dims,
+        min_similarities=args.min_similarities,
+        resolutions=args.resolutions,
+        merge_identities=args.merge_identities,
+        chimera_min_scores=args.chimera_min_scores,
+    )
+    for ds_path in args.datasets:
+        ds = load_dataset_spec(ds_path)
+        ds_out = (args.out_dir / ds.name) if args.out_dir else (ds.root / "grid_search" / args.processor)
+        run_dataset_sweep(ds, ds_out, points, mm_target=mm_target, tid_to_tax=tid_to_tax, args=args)
 
 
 if __name__ == "__main__":

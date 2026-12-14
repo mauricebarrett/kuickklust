@@ -9,9 +9,9 @@ pub const DEFAULT_SKETCH_DIM: usize = 2_048;
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Preset {
-    /// Modern ONT R10.4.1 SUP Q>=15 reads (~99% accuracy): min_similarity=0.60
+    /// Modern ONT R10.4.1 SUP Q>=15 reads (~99% accuracy): min_similarity=0.65
     OntSup,
-    /// High-accuracy PacBio HiFi / ONT Duplex / Q30+ reads (>=99.8% accuracy): min_similarity=0.65
+    /// High-accuracy PacBio HiFi / ONT Duplex / Q30+ reads (>=99.8% accuracy): min_similarity=0.70
     Hifi,
 }
 
@@ -19,10 +19,20 @@ impl Preset {
     /// Default `min_similarity` for each read-accuracy preset.
     pub fn default_min_similarity(self) -> f32 {
         match self {
-            Self::OntSup => 0.60,
-            Self::Hifi => 0.65,
+            Self::OntSup => 0.65,
+            Self::Hifi => 0.70,
         }
     }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdfMode {
+    /// Read-weighted smoothed dataset IDF: ln((1 + N) / (1 + df)) + 1 (0 if df < min_df)
+    Dataset,
+    /// Square-root dampened dataset IDF: sqrt(ln((1 + N) / (1 + df)) + 1) (0 if df < min_df)
+    DatasetSqrt,
+    /// Uniform term frequency with min_df noise filtering: 1.0 if df >= min_df, else 0.0
+    None,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +101,15 @@ pub struct Args {
     #[arg(long, default_value_t = 2, help_heading = "Encoding")]
     pub min_df: u32,
 
+    /// Inverse document frequency weighting scheme for k-mer words
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = IdfMode::DatasetSqrt,
+        help_heading = "Encoding"
+    )]
+    pub idf_mode: IdfMode,
+
     // --- Graph & Clustering ---
     /// Number of approximate nearest neighbors queried per unique sequence
     #[arg(
@@ -101,7 +120,7 @@ pub struct Args {
     )]
     pub neighbors: usize,
 
-    /// Minimum cosine similarity required to retain a k-NN graph edge [0.0, 1.0] [preset default: ont-sup=0.60, hifi=0.65]
+    /// Minimum cosine similarity required to retain a k-NN graph edge [0.0, 1.0] [preset default: ont-sup=0.65, hifi=0.70]
     #[arg(long, help_heading = "Graph & Clustering")]
     pub min_similarity: Option<f32>,
 
@@ -231,7 +250,8 @@ mod tests {
         assert_eq!(args.kmer_weight, 8);
         assert_eq!(args.rbf_bins, 2);
         assert_eq!(args.vector_dim, None);
-        assert_eq!(args.resolved_min_similarity(), 0.60);
+        assert_eq!(args.idf_mode, IdfMode::DatasetSqrt);
+        assert_eq!(args.resolved_min_similarity(), 0.65);
         assert_eq!(args.merge_identity, 0.995);
         assert_eq!(args.chimera_min_score, 0.28);
         assert_eq!(args.processor, Processor::Cpu);
@@ -260,7 +280,7 @@ mod tests {
         assert_eq!(hifi.preset, Preset::Hifi);
         assert_eq!(hifi.kmer_weight, 8);
         assert_eq!(hifi.rbf_bins, 2);
-        assert_eq!(hifi.resolved_min_similarity(), 0.65);
+        assert_eq!(hifi.resolved_min_similarity(), 0.70);
         assert_eq!(hifi.merge_identity, 0.995);
 
         let overridden = Args::try_parse_from([
@@ -280,6 +300,33 @@ mod tests {
         assert!(overridden.validate().is_ok());
         assert_eq!(overridden.resolved_min_similarity(), 0.75);
         assert_eq!(overridden.merge_identity, 0.985);
+    }
+
+    #[test]
+    fn idf_mode_parses_all_variants_and_rejects_unknown() {
+        for (flag, expected) in [
+            ("dataset", IdfMode::Dataset),
+            ("dataset-sqrt", IdfMode::DatasetSqrt),
+            ("none", IdfMode::None),
+        ] {
+            let args =
+                Args::try_parse_from(["kuickklust", "-i", "a.fq", "-o", "out", "--idf-mode", flag])
+                    .unwrap();
+            assert!(args.validate().is_ok());
+            assert_eq!(args.idf_mode, expected);
+        }
+        assert!(
+            Args::try_parse_from([
+                "kuickklust",
+                "-i",
+                "a.fq",
+                "-o",
+                "out",
+                "--idf-mode",
+                "ref16s"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
